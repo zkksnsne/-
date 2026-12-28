@@ -19,7 +19,6 @@ class MainActivity : AppCompatActivity() {
 
     private val reqCode = 1001
 
-    // 按键名称 -> Linux input-event-codes.h 标准键码
     private val keyOptions = listOf(
         "L1 (肩键左)" to 310,      // BTN_TL
         "R1 (肩键右)" to 311,      // BTN_TR
@@ -121,7 +120,7 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
-    private fun runShizukuCmd(cmd: String) {
+    private fun runShizukuCmdWithOutput(cmd: String, inputBytes: ByteArray? = null): Pair<Int, String> {
         val method = Shizuku::class.java.getDeclaredMethod(
             "newProcess",
             Array<String>::class.java,
@@ -129,43 +128,77 @@ class MainActivity : AppCompatActivity() {
             String::class.java
         )
         method.isAccessible = true
-        method.invoke(null, arrayOf("sh", "-c", cmd), null, null)
+        val process = method.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
+
+        if (inputBytes != null) {
+            process.outputStream.use { os ->
+                os.write(inputBytes)
+                os.flush()
+            }
+        } else {
+            process.outputStream.close()
+        }
+
+        val out = process.inputStream.bufferedReader().readText()
+        val err = process.errorStream.bufferedReader().readText()
+        val code = process.waitFor()
+        return code to (out + err).trim()
     }
 
     private fun startBridge() {
         if (!checkShizuku()) return
-        val binSrc = File(applicationInfo.nativeLibraryDir, "libmacrobridge.so").absolutePath
+        val binFile = File(applicationInfo.nativeLibraryDir, "libmacrobridge.so")
+        if (!binFile.exists()) {
+            statusText.text = "错误：本地找不到 ${binFile.absolutePath}"
+            return
+        }
+
         val eventPath = eventInput.text.toString().trim()
         val delay = delaySeek.progress.coerceAtLeast(10)
-
         val trigCode = keyOptions[triggerSpinner.selectedItemPosition].second
         val aimCode = keyOptions[aimSpinner.selectedItemPosition].second
         val atkCode = keyOptions[attackSpinner.selectedItemPosition].second
 
-        val cmd = """
-            pkill -f macro_bridge_bin;
-            cp "$binSrc" /data/local/tmp/macro_bridge_bin &&
-            chmod +x /data/local/tmp/macro_bridge_bin &&
-            nohup /data/local/tmp/macro_bridge_bin "$eventPath" $delay $trigCode $aimCode $atkCode >/dev/null 2>&1 &
-        """.trimIndent()
+        statusText.text = "状态：正在写入并启动..."
+        Thread {
+            runCatching {
+                val bytes = binFile.readBytes()
+                val (copyCode, copyLog) = runShizukuCmdWithOutput(
+                    "pkill -f macro_bridge_bin; cat > /data/local/tmp/macro_bridge_bin && chmod 755 /data/local/tmp/macro_bridge_bin",
+                    inputBytes = bytes
+                )
+                if (copyCode != 0) {
+                    runOnUiThread { statusText.text = "写入失败 (code=$copyCode)：$copyLog" }
+                    return@runCatching
+                }
 
-        runCatching {
-            runShizukuCmd(cmd)
-            statusText.text = "状态：已开启（文件已创建，延迟 ${delay}ms | 触发 ${keyOptions[triggerSpinner.selectedItemPosition].first}）"
-        }.onFailure {
-            statusText.text = "开启失败：${it.message}"
-        }
+                val startCmd = "nohup /data/local/tmp/macro_bridge_bin \"$eventPath\" $delay $trigCode $aimCode $atkCode >/data/local/tmp/macro.log 2>&1 & sleep 0.5; ps -ef | grep macro_bridge_bin | grep -v grep"
+                val (_, runLog) = runShizukuCmdWithOutput(startCmd)
+
+                runOnUiThread {
+                    if (runLog.contains("macro_bridge_bin")) {
+                        statusText.text = "状态：已开启并运行中（延迟 ${delay}ms | 触发 ${keyOptions[triggerSpinner.selectedItemPosition].first}）"
+                    } else {
+                        statusText.text = "启动后立即退出了，请检查节点路径或查看 /data/local/tmp/macro.log"
+                    }
+                }
+            }.onFailure {
+                runOnUiThread { statusText.text = "异常：${it.message}" }
+            }
+        }.start()
     }
 
     private fun stopBridge() {
         if (!checkShizuku()) return
-        val cmd = "pkill -f macro_bridge_bin; rm -f /data/local/tmp/macro_bridge_bin"
-
-        runCatching {
-            runShizukuCmd(cmd)
-            statusText.text = "状态：已关闭（进程已停止，临时文件已删除）"
-        }.onFailure {
-            statusText.text = "关闭失败：${it.message}"
-        }
+        Thread {
+            runCatching {
+                val (code, log) = runShizukuCmdWithOutput("pkill -f macro_bridge_bin; rm -f /data/local/tmp/macro_bridge_bin /data/local/tmp/macro.log")
+                runOnUiThread {
+                    statusText.text = if (code == 0) "状态：已关闭（进程已停止，临时文件已删除）" else "关闭返回 ($code)：$log"
+                }
+            }.onFailure {
+                runOnUiThread { statusText.text = "关闭失败：${it.message}" }
+            }
+        }.start()
     }
 }
