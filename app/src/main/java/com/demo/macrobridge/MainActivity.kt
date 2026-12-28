@@ -162,9 +162,13 @@ class MainActivity : AppCompatActivity() {
         statusText.text = "状态：正在写入并启动..."
         Thread {
             runCatching {
+                // 第 1 步：先单独杀掉旧进程（不跟写入混在一起，失败也忽略）
+                runShizukuCmdWithOutput("killall -9 macro_bridge_bin 2>/dev/null || true")
+
+                // 第 2 步：单独写入文件并授权（绝对不含 pkill/killall）
                 val bytes = binFile.readBytes()
                 val (copyCode, copyLog) = runShizukuCmdWithOutput(
-                    "pkill -f '[m]acro_bridge_bin'; cat > /data/local/tmp/macro_bridge_bin && chmod 755 /data/local/tmp/macro_bridge_bin",
+                    "cat > /data/local/tmp/macro_bridge_bin && chmod 755 /data/local/tmp/macro_bridge_bin",
                     inputBytes = bytes
                 )
                 if (copyCode != 0) {
@@ -172,6 +176,7 @@ class MainActivity : AppCompatActivity() {
                     return@runCatching
                 }
 
+                // 第 3 步：启动进程并检查状态
                 val startCmd = "nohup /data/local/tmp/macro_bridge_bin \"$eventPath\" $delay $trigCode $aimCode $atkCode >/data/local/tmp/macro.log 2>&1 & sleep 0.5; ps -ef | grep '[m]acro_bridge_bin'"
                 val (_, runLog) = runShizukuCmdWithOutput(startCmd)
 
@@ -192,7 +197,8 @@ class MainActivity : AppCompatActivity() {
         if (!checkShizuku()) return
         Thread {
             runCatching {
-                val (code, log) = runShizukuCmdWithOutput("pkill -f '[m]acro_bridge_bin'; rm -f /data/local/tmp/macro_bridge_bin /data/local/tmp/macro.log")
+                runShizukuCmdWithOutput("killall -9 macro_bridge_bin 2>/dev/null || true")
+                val (code, log) = runShizukuCmdWithOutput("rm -f /data/local/tmp/macro_bridge_bin /data/local/tmp/macro.log")
                 runOnUiThread {
                     statusText.text = if (code == 0) "状态：已关闭（进程已停止，临时文件已删除）" else "关闭返回 ($code)：$log"
                 }
